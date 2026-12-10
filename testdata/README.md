@@ -9,7 +9,9 @@ Every file here is xz-compressed. `bench/test.py` decompresses the files itself,
 | `hourly.eso.xz` | `bigout.eso` cut down to its hourly and monthly variables. Timestep stamps without data are kept, to exercise the skipping of empty rows. |
 | `lowfreq.eso.xz` | `bigout.eso` cut down to its daily and monthly variables, so rows start at the daily stamp. |
 | `monthly.eso.xz` | `bigout.eso` cut down to its monthly variables, so rows start at the monthly stamp. |
-| `<name>.ref.csv.xz` | The reference output for `<name>`, from EnergyPlus 26.2 `ReadVarsESO <name>.rvi unlimited`. |
+| `1ZoneUncontrolled.eso.xz`, `1ZoneUncontrolled.mtr.xz` | `testfiles/1ZoneUncontrolled.idf` from the EnergyPlus repo, run with `energyplus -D` (design days only) on E+ 26.2. This is the model EnergyPlus PR #11598's `test_readvars.py` uses. |
+| `meteronly.mtr.xz` | The same model with `OutputControl:Files,No,Yes,No;` appended, so only an MTR is written. This is the meter-only case from PR #11598. |
+| `<name>.ref.csv.xz` | The reference output for `<name>`, from `ReadVarsESO <name>.rvi unlimited`. The ReadVarsESO builds from EnergyPlus 25.1 and 26.2 produce identical output. |
 
 The source model is `ExampleFiles/RefBldgMediumOfficeNew2004_Chicago.idf` from EnergyPlus 26.2, run with the weather file `USA_IL_Chicago-OHare.Intl.AP.725300_TMY3.epw`. Before the run, the model was changed as follows:
 

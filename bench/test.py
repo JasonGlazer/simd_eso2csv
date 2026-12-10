@@ -37,14 +37,20 @@ try:
         ref = os.path.join(work, name + ".ref.csv")
         unxz(os.path.join(data, name + ".xz"), inp)
         unxz(os.path.join(data, name + ".ref.csv.xz"), ref)
-        for opt in (["--threads", "1"], [], ["--scalar"]):
+        # 1 thread, default (4 threads, ReadFile input), 24 threads (memory-mapped input), scalar scanner
+        for opt in (["--threads", "1"], [], ["--threads", "24"], ["--scalar"]):
             got = os.path.join(work, "got.csv")
             subprocess.run([exe, inp, got] + opt, capture_output=True, check=True)
             same = filecmp.cmp(ref, got, shallow=False)
             ok &= same
-            print(f"{name} {' '.join(opt) or '(all threads)'}: {'identical' if same else 'DIFFERENT'}", flush=True)
+            print(f"{name} {' '.join(opt) or '(default)'}: {'identical' if same else 'DIFFERENT'}", flush=True)
         os.remove(inp)
         os.remove(ref)
+    # Missing input (from EnergyPlus PR #11598's TestReadVarsMissingESO): nonzero exit plus a message naming it
+    r = subprocess.run([exe, os.path.join(work, "missing.eso"), os.path.join(work, "report.csv")], capture_output=True, text=True)
+    same = r.returncode != 0 and "missing.eso" in r.stderr and not os.path.exists(os.path.join(work, "report.csv"))
+    ok &= same
+    print(f"missing.eso: {'nonzero exit with message' if same else 'WRONG: rc=%d stderr=%r' % (r.returncode, r.stderr)}")
 finally:
     shutil.rmtree(work, ignore_errors=True)
 print("PASS" if ok else "FAIL")

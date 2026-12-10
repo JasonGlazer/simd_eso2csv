@@ -9,13 +9,14 @@
 //   * long (one value per line) -> wide (one row per timestamp) pivot per chunk
 //   * chunks are processed by a thread pool and written to the output in order
 //
-// Usage: simd_eso2csv in.eso out.csv [--threads N] [--scalar] [--no-write]
+// Usage: simd_eso2csv in.eso out.csv [--threads N] [--scalar] [--no-write] [--input=read|map]
 
 #define NOMINMAX
 #include <windows.h>
 
 #include <immintrin.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -144,18 +145,6 @@ static inline std::string_view trim(std::string_view s)
     return s;
 }
 
-static void splitFields(std::string_view line, std::vector<std::string_view> &out)
-{
-    out.clear();
-    size_t s = 0;
-    for (size_t i = 0; i <= line.size(); ++i) {
-        if (i == line.size() || line[i] == ',') {
-            out.push_back(line.substr(s, i - s));
-            s = i + 1;
-        }
-    }
-}
-
 static int toInt(std::string_view s)
 {
     s = trim(s);
@@ -170,20 +159,59 @@ static int toInt(std::string_view s)
 static const char *kMonths[] = {"January", "February", "March",     "April",   "May",      "June",
                                 "July",    "August",   "September", "October", "November", "December"};
 
-// Formats the Date/Time column from a timestamp line. Returns false if not a row-starting stamp.
+// The Date/Time column text for a row, built without heap allocation (one per timestamp line).
+struct Stamp
+{
+    char s[48];
+    uint32_t n = 0;
+    bool operator==(const Stamp &o) const { return n == o.n && memcmp(s, o.s, n) == 0; }
+    bool operator!=(const Stamp &o) const { return !(*this == o); }
+    void put(const char *p, size_t k)
+    {
+        k = std::min(k, sizeof s - n);
+        memcpy(s + n, p, k);
+        n += (uint32_t)k;
+    }
+    void put2(int v) // two-digit zero-padded (wider if needed, like %02d)
+    {
+        char b[16];
+        int k = snprintf(b, sizeof b, "%02d", v);
+        put(b, (size_t)k);
+    }
+};
+
+// Formats the Date/Time column from a timestamp line (without its trailing newline).
 // id 2: 2,dayOfSim,month,day,dst,hour,startMin,endMin,dayType  -> " MM/DD  HH:MM:SS"
 // id 3: 3,cumDay,month,day,dst,dayType                         -> " MM/DD"
 // id 4: 4,cumDays,month                                         -> "January"
 // id 5: 5,cumDays                                               -> "simdays=N"
 // id 6: 6,year                                                  -> "YYYY"
-static std::string formatStamp(int id, std::string_view line)
+static void formatStamp(int id, const char *p, const char *e, Stamp &st)
 {
-    std::vector<std::string_view> f;
-    splitFields(line, f);
-    char b[64];
-    if (id == 2 && f.size() >= 8) {
+    std::string_view f[10];
+    int nf = 0;
+    const char *s = p;
+    for (const char *q = p;; ++q) {
+        if (q == e || *q == ',') {
+            if (nf < 10) f[nf++] = std::string_view(s, (size_t)(q - s));
+            if (q == e) break;
+            s = q + 1;
+        }
+    }
+    st.n = 0;
+    if (id == 2 && nf >= 8) {
         int month = toInt(f[2]), day = toInt(f[3]), hour = toInt(f[5]);
-        double endMin = atof(std::string(trim(f[7])).c_str());
+        // endMin like "10.00" or "7.50": parse without atof (no allocation, no locale)
+        std::string_view em = trim(f[7]);
+        double endMin = 0, scale = 1;
+        bool frac = false;
+        for (char c : em) {
+            if (c == '.') frac = true;
+            else if (isDigit(c)) {
+                if (frac) endMin += (c - '0') * (scale /= 10);
+                else endMin = endMin * 10 + (c - '0');
+            }
+        }
         int hh, mm, ss;
         if (endMin >= 60.0 - 1e-9) {
             hh = hour, mm = 0, ss = 0;
@@ -192,20 +220,20 @@ static std::string formatStamp(int id, std::string_view line)
             int tot = (int)(endMin * 60.0 + 0.5);
             mm = tot / 60, ss = tot % 60;
         }
-        snprintf(b, sizeof b, " %02d/%02d  %02d:%02d:%02d", month, day, hh, mm, ss);
-        return b;
-    }
-    if (id == 3 && f.size() >= 4) {
-        snprintf(b, sizeof b, " %02d/%02d", toInt(f[2]), toInt(f[3]));
-        return b;
-    }
-    if (id == 4 && f.size() >= 3) {
+        st.put(" ", 1), st.put2(month), st.put("/", 1), st.put2(day), st.put("  ", 2);
+        st.put2(hh), st.put(":", 1), st.put2(mm), st.put(":", 1), st.put2(ss);
+    } else if (id == 3 && nf >= 4) {
+        st.put(" ", 1), st.put2(toInt(f[2])), st.put("/", 1), st.put2(toInt(f[3]));
+    } else if (id == 4 && nf >= 3) {
         int m = toInt(f[2]);
-        return (m >= 1 && m <= 12) ? kMonths[m - 1] : "";
+        if (m >= 1 && m <= 12) st.put(kMonths[m - 1], strlen(kMonths[m - 1]));
+    } else if (id == 5 && nf >= 2) {
+        std::string_view v = trim(f[1]);
+        st.put("simdays=", 8), st.put(v.data(), v.size());
+    } else if (id == 6 && nf >= 2) {
+        std::string_view v = trim(f[1]);
+        st.put(v.data(), v.size());
     }
-    if (id == 5 && f.size() >= 2) return "simdays=" + std::string(trim(f[1]));
-    if (id == 6 && f.size() >= 2) return std::string(trim(f[1]));
-    return "";
 }
 
 // ---------------------------------------------------------------- dictionary
@@ -284,14 +312,14 @@ static size_t lineAfter(const char *buf, size_t p, size_t end)
 static size_t findSafeSplit(const char *buf, size_t from, size_t end, int rowId)
 {
     size_t p = lineAfter(buf, from, end); // move to a line start
-    std::string prevKey;
+    Stamp prevKey, key;
     bool havePrev = false;
     while (p < end) {
         size_t e = lineAfter(buf, p, end);
         if (e - p >= 2 && buf[p + 1] == ',') {
             if (buf[p] == '1') return p;
             if (buf[p] == '0' + rowId) {
-                std::string key = formatStamp(rowId, std::string_view(buf + p, e - p - 1));
+                formatStamp(rowId, buf + p, buf + e - 1, key);
                 if (havePrev && key != prevKey) return p;
                 prevKey = key;
                 havePrev = true;
@@ -309,71 +337,114 @@ struct Slot
     uint32_t n;
 };
 
+// Growable output buffer. Unlike std::string::resize it never zero-fills, and buffers are recycled
+// between chunks so their pages stay mapped and warm in cache.
+struct OutBuf
+{
+    char *data = nullptr;
+    size_t size = 0, cap = 0;
+    ~OutBuf() { free(data); }
+    inline char *reserveTail(size_t n) // returns write pointer with at least n bytes free
+    {
+        if (size + n > cap) {
+            size_t nc = std::max(cap * 2, size + n + ((size_t)1 << 20));
+            char *nd = (char *)malloc(nc);
+            if (size) memcpy(nd, data, size);
+            free(data);
+            data = nd, cap = nc;
+        }
+        return data + size;
+    }
+};
+
+static constexpr size_t kCopy = 32; // fixed-size over-copy width for values
+
 struct RowBuilder
 {
     std::vector<Slot> slots;
-    std::vector<int32_t> touched;
+    std::vector<int32_t> touched; // columns set in this row, normally already in increasing order
     int32_t maxCol = -1;
-    std::string stamp;
+    bool sorted = true;
+    uint32_t valueBytes = 0;
+    Stamp stamp;
     bool open = false;
-    std::string *out;
+    OutBuf *out;
+    const char *srcEnd; // end of the mapped input: over-copying must not read past it
 
-    explicit RowBuilder(size_t ncols, std::string *o) : slots(ncols, Slot{nullptr, 0}), out(o) {}
+    RowBuilder(size_t ncols, OutBuf *o, const char *srcEnd_) : slots(ncols, Slot{nullptr, 0}), out(o), srcEnd(srcEnd_)
+    {
+        touched.reserve(ncols);
+    }
 
     inline void set(int32_t col, const char *p, uint32_t n)
     {
-        if (!slots[col].p) touched.push_back(col);
+        if (!slots[col].p) {
+            touched.push_back(col);
+            if (col < maxCol) sorted = false;
+            else maxCol = col;
+        } else {
+            valueBytes -= slots[col].n;
+        }
         slots[col] = Slot{p, n};
-        if (col > maxCol) maxCol = col;
+        valueBytes += n;
     }
     void flush()
     {
         if (!open) return;
-        if (touched.empty()) { // ReadVarsESO omits rows with no values
-            open = false;
-            return;
-        }
-        std::string &o = *out;
-        o += stamp;
-        // pre-size: commas + values
-        size_t need = (size_t)(maxCol + 1) + 3;
-        for (int32_t c : touched) need += slots[c].n;
-        size_t base = o.size();
-        o.resize(base + need);
-        char *w = &o[base];
-        for (int32_t c = 0; c <= maxCol; ++c) {
-            *w++ = ',';
-            const Slot &s = slots[c];
-            if (s.p) {
-                memcpy(w, s.p, s.n);
-                w += s.n;
+        open = false;
+        if (touched.empty()) return; // ReadVarsESO omits rows with no values
+        if (!sorted) std::sort(touched.begin(), touched.end()); // rows where daily/monthly values merged in
+        // stamp + one comma per column + values + " \r\n" + over-copy slack
+        size_t need = stamp.n + (size_t)(maxCol + 1) + valueBytes + 3 + kCopy;
+        char *w = out->reserveTail(need);
+        char *const w0 = w;
+        memcpy(w, stamp.s, stamp.n);
+        w += stamp.n;
+        int32_t prev = -1;
+        for (int32_t c : touched) {
+            int32_t gap = c - prev; // one comma before each column prev+1..c
+            if (gap == 1) *w++ = ',';
+            else {
+                memset(w, ',', (size_t)gap);
+                w += gap;
             }
+            const Slot &s = slots[c];
+            if (s.n <= kCopy && s.p + kCopy <= srcEnd) {
+                _mm256_storeu_si256((__m256i *)w, _mm256_loadu_si256((const __m256i *)s.p));
+            } else {
+                memcpy(w, s.p, s.n);
+            }
+            w += s.n;
+            slots[c].p = nullptr;
+            prev = c;
         }
         *w++ = ' '; // ReadVarsESO ends each line with " \r\n"
         *w++ = '\r';
         *w++ = '\n';
-        o.resize(w - o.data());
-        for (int32_t c : touched) slots[c].p = nullptr;
+        out->size += (size_t)(w - w0);
         touched.clear();
         maxCol = -1;
-        open = false;
+        sorted = true;
+        valueBytes = 0;
     }
-    void startRow(std::string &&s)
+    void startRow(const Stamp &s)
     {
         flush();
-        stamp = std::move(s);
+        stamp = s;
         open = true;
     }
 };
 
 template <class Scanner>
-static void convertChunk(const char *buf, size_t begin, size_t end, const Dictionary &dict, std::string &out)
+static void convertChunk(const char *buf, size_t end, const char *srcEnd, const Dictionary &dict, OutBuf &out)
 {
-    RowBuilder row(dict.names.size(), &out);
+    // buf[0, end) is one chunk starting at a row boundary; srcEnd bounds how far values may be over-read
+    RowBuilder row(dict.names.size(), &out, srcEnd);
+    Stamp st;
     const int32_t *colOf = dict.colOfId.data();
     const size_t nIds = dict.colOfId.size();
-    Scanner sc(buf, begin, end);
-    size_t p = begin;
+    Scanner sc(buf, 0, end);
+    size_t p = 0;
     while (p < end) {
         size_t c1 = sc.next(); // end of id field (',' or '\n')
         if (c1 >= end) break;
@@ -394,15 +465,16 @@ static void convertChunk(const char *buf, size_t begin, size_t end, const Dictio
         }
         if (id <= 6) {
             size_t e = lineAfter(buf, p, end);
-            std::string_view line(buf + p, (e > p ? e - 1 : p) - p);
+            const char *le = buf + (e > p ? e - 1 : p);
             if (id == 1) {
                 row.flush();
             } else if ((int)id == dict.rowId) {
                 // a stamp repeating the open row's time (e.g. hourly stamp after the last timestep) merges into it
-                std::string s = formatStamp((int)id, line);
-                if (!row.open || s != row.stamp) row.startRow(std::move(s));
+                formatStamp((int)id, buf + p, le, st);
+                if (!row.open || st != row.stamp) row.startRow(st);
             } else if (!row.open && (int)id > dict.rowId) {
-                row.startRow(formatStamp((int)id, line));
+                formatStamp((int)id, buf + p, le, st);
+                row.startRow(st);
             }
             // lower-frequency stamps (id > rowId) merge their values into the current row
             p = e;
@@ -424,20 +496,186 @@ static void convertChunk(const char *buf, size_t begin, size_t end, const Dictio
     row.flush();
 }
 
+// ---------------------------------------------------------------- conversion drivers
+// Each worker reads its chunk with ReadFile into a reused buffer. For a file in the OS cache this is
+// cheaper than page-faulting a memory-mapped view (~0.07 s vs ~0.12 s per 526 MB on one thread), and
+// the buffer stays warm in cache. The memory map is still used for the dictionary and chunk splitting.
+struct Reader
+{
+    HANDLE h = INVALID_HANDLE_VALUE;
+    char *data = nullptr; // chunk bytes
+    const char *srcEnd = nullptr; // values may be over-read up to here
+    size_t cap = 0;
+    const char *mapped = nullptr; // if set, use the memory map instead of ReadFile
+    size_t mappedSize = 0;
+    char *own = nullptr;
+    Reader(const char *path, const char *map, size_t mapSize) : mapped(map), mappedSize(mapSize)
+    {
+        if (!mapped) h = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+    }
+    ~Reader()
+    {
+        free(own);
+        if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
+    }
+    // makes [off, off+len) available at data, with srcEnd >= data + len (+ kCopy when reading)
+    bool read(size_t off, size_t len)
+    {
+        if (mapped) {
+            data = const_cast<char *>(mapped + off);
+            srcEnd = mapped + mappedSize;
+            return true;
+        }
+        data = own;
+        if (len + kCopy > cap) {
+            free(own);
+            cap = len + kCopy + (len >> 2);
+            data = own = (char *)malloc(cap);
+        }
+        srcEnd = data + len + kCopy;
+        size_t got = 0;
+        while (got < len) {
+            OVERLAPPED ov{};
+            uint64_t o = off + got;
+            ov.Offset = (DWORD)o;
+            ov.OffsetHigh = (DWORD)(o >> 32);
+            DWORD r = 0, k = (DWORD)std::min<size_t>(len - got, (size_t)1 << 30);
+            if (!ReadFile(h, data + got, k, &r, &ov) || r == 0) return false;
+            got += r;
+        }
+        return true;
+    }
+};
+
+struct Job
+{
+    const char *path;
+    const char *map; // non-null: read chunks from the memory map
+    size_t mapSize;
+    const Dictionary *dict;
+    const std::vector<size_t> *bounds;
+    bool scalar;
+    size_t chunks() const { return bounds->size() - 1; }
+    void run(size_t i, OutBuf &b, Reader &rd) const
+    {
+        b.size = 0;
+        size_t off = (*bounds)[i], len = (*bounds)[i + 1] - off;
+        if (!rd.read(off, len)) {
+            fprintf(stderr, "read failed\n");
+            exit(1);
+        }
+        if (scalar) convertChunk<ScalarScanner>(rd.data, len, rd.srcEnd, *dict, b);
+        else convertChunk<SimdScanner>(rd.data, len, rd.srcEnd, *dict, b);
+    }
+};
+
+static OutBuf *takeBuf(std::vector<OutBuf *> &freeBufs)
+{
+    if (freeBufs.empty()) return new OutBuf;
+    OutBuf *b = freeBufs.back();
+    freeBufs.pop_back();
+    return b;
+}
+
+static void writeAll(HANDLE fo, const char *p, size_t n)
+{
+    while (n) {
+        DWORD w = 0, k = (DWORD)std::min<size_t>(n, (size_t)1 << 30);
+        if (!WriteFile(fo, p, k, &w, nullptr) || w == 0) {
+            fprintf(stderr, "write failed\n");
+            exit(1);
+        }
+        p += w, n -= w;
+    }
+}
+
+// Ordered writer: workers parse chunks ahead, the calling thread WriteFile()s them in order.
+// With one thread the same buffer is reused for every chunk. fo may be INVALID_HANDLE_VALUE (timing only).
+static uint64_t runOrdered(const Job &job, unsigned nThreads, HANDLE fo)
+{
+    const size_t n = job.chunks();
+    uint64_t bytes = 0;
+    auto emit = [&](OutBuf *b) {
+        bytes += b->size;
+        if (fo != INVALID_HANDLE_VALUE) writeAll(fo, b->data, b->size);
+    };
+    if (nThreads == 1) {
+        OutBuf b;
+        Reader rd(job.path, job.map, job.mapSize);
+        for (size_t i = 0; i < n; ++i) {
+            job.run(i, b, rd);
+            emit(&b);
+        }
+        return bytes;
+    }
+    std::vector<OutBuf *> outs(n, nullptr), freeBufs;
+    std::vector<char> done(n, 0);
+    std::mutex mtx;
+    std::condition_variable cvDone, cvAhead;
+    std::atomic<size_t> nextChunk{0};
+    size_t written = 0;                           // guarded by mtx
+    const size_t maxAhead = (size_t)nThreads + 2; // bounds buffers in flight: fewer fresh pages, warmer cache
+    std::vector<std::thread> pool;
+    for (unsigned t = 0; t < nThreads; ++t)
+        pool.emplace_back([&] {
+            Reader rd(job.path, job.map, job.mapSize); // own handle per thread so positional reads don't serialize
+            for (;;) {
+                size_t i = nextChunk++;
+                if (i >= n) return;
+                OutBuf *b;
+                {
+                    std::unique_lock<std::mutex> lk(mtx);
+                    cvAhead.wait(lk, [&] { return i < written + maxAhead; });
+                    b = takeBuf(freeBufs);
+                }
+                job.run(i, *b, rd);
+                {
+                    std::lock_guard<std::mutex> lk(mtx);
+                    outs[i] = b;
+                    done[i] = 1;
+                }
+                cvDone.notify_one();
+            }
+        });
+    for (size_t i = 0; i < n; ++i) {
+        OutBuf *b;
+        {
+            std::unique_lock<std::mutex> lk(mtx);
+            cvDone.wait(lk, [&] { return done[i] != 0; });
+            b = outs[i];
+        }
+        emit(b);
+        {
+            std::lock_guard<std::mutex> lk(mtx);
+            freeBufs.push_back(b);
+            written = i + 1;
+        }
+        cvAhead.notify_all();
+    }
+    for (auto &th : pool) th.join();
+    for (OutBuf *b : freeBufs) delete b;
+    return bytes;
+}
+
 // ---------------------------------------------------------------- main
 int main(int argc, char **argv)
 {
     if (argc < 3) {
-        fprintf(stderr, "usage: simd_eso2csv in.eso out.csv [--threads N] [--scalar] [--no-write]\n");
+        fprintf(stderr, "usage: simd_eso2csv in.eso out.csv [--threads N] [--scalar] [--no-write] [--input=read|map]\n");
         return 2;
     }
     const char *inPath = argv[1], *outPath = argv[2];
-    unsigned nThreads = std::thread::hardware_concurrency();
+    // Default 4 threads: one thread parses ~0.8 GB/s of ESO while the single in-order writer pushes ~2 GB/s
+    // of CSV into the OS file cache, so ~3-4 parsers keep the writer saturated; more only contend with it.
+    unsigned nThreads = std::min(4u, std::max(1u, std::thread::hardware_concurrency()));
     bool scalar = false, noWrite = false;
+    int input = -1; // -1 auto, 0 ReadFile, 1 memory map
     for (int i = 3; i < argc; ++i) {
         if (!strcmp(argv[i], "--threads") && i + 1 < argc) nThreads = (unsigned)atoi(argv[++i]);
         else if (!strcmp(argv[i], "--scalar")) scalar = true;
         else if (!strcmp(argv[i], "--no-write")) noWrite = true;
+        else if (!strcmp(argv[i], "--input=read")) input = 0;
+        else if (!strcmp(argv[i], "--input=map")) input = 1;
     }
     if (nThreads < 1) nThreads = 1;
 
@@ -457,10 +695,11 @@ int main(int argc, char **argv)
     }
     auto t1 = Clock::now();
 
-    // chunk boundaries
+    // chunk boundaries: ~2 MB chunks (at least 8 per thread), small enough that each chunk's output
+    // buffer stays in cache and is recycled, large enough that per-chunk overhead is negligible
     size_t body = dict.bodyStart, bodyLen = size - body;
-    size_t nChunks = nThreads == 1 ? 1 : (size_t)nThreads * 8;
-    if (bodyLen < (size_t)4 << 20) nChunks = 1;
+    size_t nChunks = std::max<size_t>((size_t)nThreads * 8, bodyLen / ((size_t)2 << 20));
+    if (bodyLen < ((size_t)1 << 20)) nChunks = 1;
     std::vector<size_t> bounds{body};
     for (size_t k = 1; k < nChunks; ++k) {
         size_t target = body + bodyLen / nChunks * k;
@@ -472,79 +711,33 @@ int main(int argc, char **argv)
     nChunks = bounds.size() - 1;
     auto t2 = Clock::now();
 
-    FILE *fo = nullptr;
-    if (!noWrite) {
-        fo = fopen(outPath, "wb");
-        if (!fo) {
+    // Chunk input: ReadFile into a reused per-thread buffer is cheaper than faulting in mapped pages, but
+    // with many threads the parallel kernel copies contend; there the shared memory map is faster.
+    bool mapInput = input == 1 || (input == -1 && nThreads > 4);
+    Job job{inPath, mapInput ? buf : nullptr, size, &dict, &bounds, scalar};
+    uint64_t bytesOut = 0;
+    if (noWrite) {
+        bytesOut = runOrdered(job, nThreads, INVALID_HANDLE_VALUE);
+    } else {
+        HANDLE fo = CreateFileA(outPath, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (fo == INVALID_HANDLE_VALUE) {
             fprintf(stderr, "cannot write %s\n", outPath);
             return 1;
         }
-        setvbuf(fo, nullptr, _IOFBF, 1 << 20);
         std::string hdr = "Date/Time";
-        for (auto &n : dict.names) hdr += ',' + n;
+        for (auto &nm : dict.names) hdr += ',' + nm;
         hdr += " \r\n";
-        fwrite(hdr.data(), 1, hdr.size(), fo);
+        writeAll(fo, hdr.data(), hdr.size());
+        bytesOut = runOrdered(job, nThreads, fo);
+        CloseHandle(fo);
     }
-
-    std::vector<std::string> outs(nChunks);
-    std::vector<char> done(nChunks, 0);
-    std::mutex mtx;
-    std::condition_variable cv;
-    std::atomic<size_t> nextChunk{0};
-    std::atomic<uint64_t> bytesOut{0};
-
-    auto work = [&](size_t i) {
-        outs[i].reserve((bounds[i + 1] - bounds[i]) * 9 / 10);
-        if (scalar) convertChunk<ScalarScanner>(buf, bounds[i], bounds[i + 1], dict, outs[i]);
-        else convertChunk<SimdScanner>(buf, bounds[i], bounds[i + 1], dict, outs[i]);
-    };
-
-    double writeSecs = 0;
-    auto emit = [&](size_t i) {
-        auto a = Clock::now();
-        bytesOut += outs[i].size();
-        if (fo) fwrite(outs[i].data(), 1, outs[i].size(), fo);
-        std::string().swap(outs[i]);
-        writeSecs += secs(a, Clock::now());
-    };
-
-    if (nThreads == 1) {
-        for (size_t i = 0; i < nChunks; ++i) {
-            work(i);
-            emit(i);
-        }
-    } else {
-        std::vector<std::thread> pool;
-        for (unsigned t = 0; t < nThreads; ++t)
-            pool.emplace_back([&] {
-                for (;;) {
-                    size_t i = nextChunk++;
-                    if (i >= nChunks) return;
-                    work(i);
-                    {
-                        std::lock_guard<std::mutex> lk(mtx);
-                        done[i] = 1;
-                    }
-                    cv.notify_all();
-                }
-            });
-        // main thread writes chunks in order as they complete (overlaps I/O with parsing)
-        for (size_t i = 0; i < nChunks; ++i) {
-            std::unique_lock<std::mutex> lk(mtx);
-            cv.wait(lk, [&] { return done[i] != 0; });
-            lk.unlock();
-            emit(i);
-        }
-        for (auto &th : pool) th.join();
-    }
-    if (fo) fclose(fo);
     auto t3 = Clock::now();
 
     fprintf(stderr,
-            "simd_eso2csv: %s, %u thread(s), %zu chunk(s), %zu columns\n"
+            "simd_eso2csv: %s, %s, %u thread(s), %zu chunk(s), %zu columns\n"
             "  input %.1f MB, output %.1f MB\n"
-            "  dictionary %.3fs, split %.3fs, convert+write %.3fs (writer busy %.3fs), total %.3fs  (%.0f MB/s)\n",
-            scalar ? "scalar" : "avx2", nThreads, nChunks, dict.names.size(), size / 1e6, bytesOut.load() / 1e6, secs(t0, t1),
-            secs(t1, t2), secs(t2, t3), writeSecs, secs(t0, t3), size / 1e6 / secs(t0, t3));
+            "  dictionary %.3fs, split %.3fs, convert+write %.3fs, total %.3fs  (%.0f MB/s)\n",
+            scalar ? "scalar" : "avx2", noWrite ? "no write" : "written", nThreads, nChunks, dict.names.size(), size / 1e6, bytesOut / 1e6, secs(t0, t1),
+            secs(t1, t2), secs(t2, t3), secs(t0, t3), size / 1e6 / secs(t0, t3));
     return 0;
 }
