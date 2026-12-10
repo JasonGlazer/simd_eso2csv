@@ -1,0 +1,12 @@
+build/
+out/
+*.exe
+*.obj
+*.pdb
+*.ilk
+# test data and outputs
+*.eso
+*.mtr
+*.csv
+*.rvi
+*.audit
