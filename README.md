@@ -89,6 +89,27 @@ Test input: an annual run of `RefBldgMediumOfficeNew2004_Chicago` on EnergyPlus 
 | simd_eso2csv, 1 thread | 0.67 s | ~145× |
 | simd_eso2csv, default (4 threads) | 0.27 s | ~360× |
 
+### Every test case: ReadVarsESO 25.1 vs simd_eso2csv (4 threads)
+
+Each case was run 3 times per tool, and the table gives the mean wall-clock time. Both tools' outputs matched the saved reference CSV on every run. Times include process start-up, measured the same way for both tools with `bench/compare.py`.
+
+| Test file | ESO/MTR size | ReadVarsESO 25.1 | simd_eso2csv (4 threads) | Speedup |
+|---|---|---|---|---|
+| `bigout.eso` | 526.0 MB | 95.45 s | 0.49 s | 196× |
+| `hourly.eso` | 69.4 MB | 18.62 s | 0.27 s | 69× |
+| `bigout.mtr` | 3.8 MB | 1.80 s | 0.28 s | 6.4× |
+| `lowfreq.eso` | 844 KB | 0.30 s | 0.20 s | 1.5× |
+| `1ZoneUncontrolled.eso` | 143 KB | 0.29 s | 0.44 s* | 0.6×* |
+| `monthly.eso` | 46 KB | 0.26 s | 0.20 s | 1.3× |
+| `1ZoneUncontrolled.mtr` | 5 KB | 0.25 s | 0.23 s | 1.1× |
+| `meteronly.mtr` | 5 KB | 0.25 s | 0.19 s | 1.3× |
+
+On this machine, launching any process takes about 0.19–0.24 s. Even `cmd /c exit` averages 192 ms, most likely because security software checks each launch. That fixed cost dominates every file under a few MB for both tools, so those speedups mostly compare start-up times.
+
+\* The `1ZoneUncontrolled.eso` mean includes one 0.92 s first run, apparently that launch-time check. The other two runs took 0.21 s and 0.20 s, which is 1.4× faster than ReadVarsESO.
+
+simd_eso2csv's own reported time for `bigout.eso` is about 0.27 s; the remaining ~0.2 s is process start-up and exit.
+
 Effect of the second optimization round (alternating runs of the old and new builds, 9 each):
 
 | Threads | 1 | 2 | 4 | 8 | 12 | 24 |
@@ -125,4 +146,10 @@ Scripts:
 
   For each test file, it requires output identical to the saved reference in four modes: 1 thread, the default, 24 threads (memory-mapped input), and scalar scanning. It also checks that a missing input file fails cleanly.
 - `bench/verify.py` checks that the output is identical to ReadVarsESO's on the files you give it. It runs ReadVarsESO live.
+- `bench/compare.py` times ReadVarsESO against simd_eso2csv on every test file. It runs each case N times (default 3), checks both outputs against the reference, and prints the Markdown table above:
+
+  ```powershell
+  python bench\compare.py build\simd_eso2csv.exe C:\EnergyPlusV25-1-0\PostProcess\ReadVarsESO.exe 3 4
+  ```
+
 - `bench/bench.py` measures thread scaling (decompress `testdata/bigout.eso.xz` first), AVX2 versus scalar scanning, and timing with and without writing the CSV.
