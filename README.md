@@ -71,7 +71,15 @@ Times for parsing only, without writing the CSV:
 - When the CSV is written, gains stop at about 4 threads. The limit is the single writer thread, which writes to the OS file cache at about 1.6 GB/s.
 - AVX2 scanning is about 25–30% faster on one thread, and makes no difference from 8 threads up. ESO lines are short, so building the output rows costs more than finding the delimiters.
 
-## Scripts
+## Tests and scripts
 
-- `bench/verify.py` checks that the output is identical to ReadVarsESO's on the files you give it.
-- `bench/bench.py` measures thread scaling, AVX2 versus scalar scanning, and timing with and without writing the CSV.
+`testdata/` holds xz-compressed test ESO/MTR files with their saved ReadVarsESO output. `testdata/README.md` describes how they were made.
+
+- `bench/test.py` is the regression test. It decompresses each test file, runs it in 1-thread, all-thread and scalar modes, and requires output identical to the saved reference. No EnergyPlus install is needed:
+
+  ```powershell
+  python bench\test.py build\simd_eso2csv.exe
+  ```
+
+- `bench/verify.py` checks that the output is identical to ReadVarsESO's on the files you give it. It runs ReadVarsESO live.
+- `bench/bench.py` measures thread scaling (decompress `testdata/bigout.eso.xz` first), AVX2 versus scalar scanning, and timing with and without writing the CSV.
